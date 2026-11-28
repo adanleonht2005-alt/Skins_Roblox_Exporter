@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Roblox Avatar 3D · Visor y exportador</title>
+<style>
+:root{--bg:#101218;--panel:#181b23;--line:#272b37;--text:#e8eaf0;--mute:#8d93a5;--acc:#7aa7ff;--acc2:#a6c2ff;--err:#ff7a7a;--ok:#7be0a8}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--text);font:15px/1.5 "Segoe UI",system-ui,-apple-system,sans-serif;display:flex;flex-direction:column}
+header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line);background:var(--panel)}
+h1{font-size:17px;margin:0 8px 0 0;font-weight:650;letter-spacing:.2px}
+.search{display:flex;gap:8px;flex:1;min-width:260px;max-width:560px}
+input[type=text]{flex:1;min-width:0;background:var(--bg);border:1px solid var(--line);color:var(--text);padding:10px 12px;border-radius:8px;font:inherit}
+input[type=text]:focus,button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+button{background:var(--acc);color:#0b1020;border:0;border-radius:8px;padding:10px 16px;font:inherit;font-weight:600;cursor:pointer}
+button:hover:not(:disabled){background:var(--acc2)}
+button:disabled{opacity:.4;cursor:not-allowed}
+button.sec{background:transparent;color:var(--text);border:1px solid var(--line);text-align:left}
+button.sec:hover:not(:disabled){background:var(--line)}
+main{flex:1;display:flex;min-height:0}
+#stage{flex:1;position:relative;min-width:0}
+#view{position:absolute;inset:0}
+#status{position:absolute;left:12px;bottom:12px;right:12px;padding:9px 13px;border-radius:8px;background:rgba(24,27,35,.92);border:1px solid var(--line);color:var(--mute);pointer-events:none}
+#status.err{color:var(--err);border-color:var(--err)}
+#status.ok{color:var(--ok)}
+#status.busy::before{content:"";display:inline-block;width:11px;height:11px;margin-right:9px;border:2px solid var(--acc);border-right-color:transparent;border-radius:50%;vertical-align:-1px;animation:sp .8s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){#status.busy::before{animation:none}}
+aside{width:250px;padding:16px;border-left:1px solid var(--line);background:var(--panel);overflow:auto;display:flex;flex-direction:column;gap:8px}
+aside h2{font-size:13px;margin:10px 0 2px;color:var(--mute);font-weight:600}
+aside h2:first-child{margin-top:0}
+label.chk{display:flex;gap:9px;align-items:center;cursor:pointer}
+#who{font-weight:600;word-break:break-all}
+@media(max-width:720px){main{flex-direction:column}aside{width:auto;border-left:0;border-top:1px solid var(--line);max-height:42%}#stage{min-height:300px}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Roblox Avatar 3D</h1>
+  <div class="search">
+    <input id="user" type="text" placeholder="Username de Roblox" autocomplete="off" spellcheck="false" aria-label="Username de Roblox">
+    <button id="load">Cargar avatar</button>
+  </div>
+</header>
+<main>
+  <div id="stage"><div id="view"></div><div id="status">Escribe un username y pulsa Cargar avatar.</div></div>
+  <aside>
+    <h2>Avatar</h2>
+    <div id="who">Sin avatar cargado</div>
+    <h2>Vista</h2>
+    <label class="chk"><input type="checkbox" id="rot" checked> Rotación automática</label>
+    <label class="chk"><input type="checkbox" id="wire"> Wireframe</label>
+    <h2>Exportar</h2>
+    <button class="sec" data-fmt="glb" disabled>.glb (texturas embebidas)</button>
+    <button class="sec" data-fmt="zip" disabled>.zip (obj + mtl + texturas)</button>
+    <button class="sec" data-fmt="stl" disabled>.stl (impresión 3D)</button>
+    <button class="sec" data-fmt="usdz" disabled>.usdz</button>
+  </aside>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script type="importmap">
+{"imports":{
+  "three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
+import { MTLLoader } from 'three/addons/loaders/MTLLoader.js';
+import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+import { STLExporter } from 'three/addons/exporters/STLExporter.js';
+import { USDZExporter } from 'three/addons/exporters/USDZExporter.js';
+
+const $ = s => document.querySelector(s);
+const statusEl = $('#status'), userEl = $('#user'), loadBtn = $('#load');
+const exportBtns = [...document.querySelectorAll('[data-fmt]')];
+
+/* ---------- Estado de la app ---------- */
+let current = null; // { name, group, objText, mtlText, textures:[{hash,blob,url}] }
+let blobUrls = [];
+
+function setStatus(msg, type = '') { statusEl.textContent = msg; statusEl.className = type; }
+
+/* ---------- Escena Three.js ---------- */
+const view = $('#view');
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.shadowMap.enabled = true;
+view.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x101218);
+scene.fog = new THREE.Fog(0x101218, 14, 34);
+const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 100);
+camera.position.set(0, 2.6, 8);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 2, 0);
+controls.enableDamping = true;
+controls.autoRotate = true;
+controls.autoRotateSpeed = 2;
+controls.minDistance = 2;
+controls.maxDistance = 20;
+controls.maxPolarAngle = Math.PI * 0.55;
+
+scene.add(new THREE.AmbientLight(0xffffff, 0.55));
+scene.add(new THREE.HemisphereLight(0xcfe0ff, 0x2a2d3a, 0.7));
+const key = new THREE.DirectionalLight(0xffffff, 1.6);
+key.position.set(4, 8, 6);
+key.castShadow = true;
+key.shadow.mapSize.set(1024, 1024);
+scene.add(key);
+const rim = new THREE.DirectionalLight(0x7aa7ff, 0.8);
+rim.position.set(-5, 4, -6);
+scene.add(rim);
+
+const grid = new THREE.GridHelper(12, 24, 0x3a4052, 0x232734);
+scene.add(grid);
+const platform = new THREE.Mesh(new THREE.CylinderGeometry(2.2, 2.2, 0.08, 64), new THREE.MeshStandardMaterial({ color: 0x1d212c, roughness: 0.8 }));
+platform.position.y = -0.04;
+platform.receiveShadow = true;
+scene.add(platform);
+
+const avatarRoot = new THREE.Group();
+scene.add(avatarRoot);
+
+function resize() {
+  const w = view.clientWidth, h = view.clientHeight;
+  if (!w || !h) return;
+  renderer.setSize(w, h);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe(view);
+resize();
+renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); });
+
+$('#rot').addEventListener('change', e => controls.autoRotate = e.target.checked);
+$('#wire').addEventListener('change', e => applyWireframe(e.target.checked));
+function applyWireframe(on) {
+  if (!current) return;
+  current.group.traverse(o => {
+    if (!o.isMesh) return;
+    (Array.isArray(o.material) ? o.material : [o.material]).forEach(m => { m.wireframe = on; });
+  });
+}
+
+/* ---------- Red: fetch con respaldo CORS ---------- */
+const PROXY = 'https://corsproxy.io/?';
+async function smartFetch(url, as = 'json') {
+  const read = r => as === 'json' ? r.json() : as === 'text' ? r.text() : r.blob();
+  try {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return await read(r);
+  } catch (e) {
+    const r = await fetch(PROXY + encodeURIComponent(url));
+    if (!r.ok) throw new Error('No se pudo descargar ' + url + ' (HTTP ' + r.status + ')');
+    return await read(r);
+  }
+}
+
+/* Convierte un hash de Roblox a su URL de CDN (t0..t7) */
+function hashToUrl(hash) {
+  let i = 31;
+  for (let c = 0; c < hash.length; c++) i ^= hash.charCodeAt(c);
+  return `https://t${i % 8}.rbxcdn.com/${hash}`;
+}
+/* Acepta tanto un hash como una URL completa */
+function resolveAsset(v) {
+  if (!v) return null;
+  if (/^https?:\/\//i.test(v)) return v;
+  return hashToUrl(v.replace(/^.*\//, ''));
+}
+const hashOf = v => v.replace(/^https?:\/\/[^/]+\//, '').replace(/^.*\//, '');
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/* ---------- Flujo principal ---------- */
+async function loadAvatar() {
+  const username = userEl.value.trim();
+  if (!username) { setStatus('Escribe un username de Roblox.', 'err'); return; }
+  loadBtn.disabled = true;
+  exportBtns.forEach(b => b.disabled = true);
+  try {
+    // Paso 1: userId
+    setStatus('Buscando usuario...', 'busy');
+    const ur = await fetch('https://users.roproxy.com/v1/usernames/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ usernames: [username], excludeBannedUsers: false })
+    });
+    if (!ur.ok) throw new Error('El servicio de usuarios respondió con error ' + ur.status + '. Inténtalo de nuevo.');
+    const uj = await ur.json();
+    if (!uj.data || !uj.data.length) throw new Error(`El usuario "${username}" no existe. Revisa que esté bien escrito.`);
+    const { id: userId, name } = uj.data[0];
+
+    // Paso 2: metadata 3D (con reintentos mientras Roblox genera el modelo)
+    setStatus('Generando modelo 3D en Roblox...', 'busy');
+    let meta = null;
+    for (let t = 0; t < 25; t++) {
+      const mr = await fetch(`https://thumbnails.roproxy.com/v1/users/avatar-3d?userId=${userId}`);
+      if (!mr.ok) throw new Error('No se pudo obtener el avatar 3D (HTTP ' + mr.status + ').');
+      meta = await mr.json();
+      if (meta.state === 'Completed') break;
+      if (meta.state === 'Error' || meta.state === 'Blocked' || meta.state === 'TemporarilyUnavailable') {
+        throw new Error('Roblox no pudo generar el avatar 3D (estado: ' + meta.state + ').');
+      }
+      await sleep(1500);
+    }
+    if (!meta || meta.state !== 'Completed') throw new Error('Roblox tardó demasiado en generar el modelo. Inténtalo en unos segundos.');
+
+    // Paso 3: JSON con hashes
+    setStatus('Descargando mallas y texturas...', 'busy');
+    const desc = await smartFetch(meta.imageUrl, 'json');
+    const objUrl = resolveAsset(desc.obj), mtlUrl = resolveAsset(desc.mtl);
+    if (!objUrl || !mtlUrl) throw new Error('La respuesta de Roblox no incluye malla (.obj/.mtl).');
+    const [objText, mtlRaw] = await Promise.all([smartFetch(objUrl, 'text'), smartFetch(mtlUrl, 'text')]);
+
+    const texHashes = [...new Set((desc.textures || []).map(hashOf))];
+    const textures = await Promise.all(texHashes.map(async hash => {
+      const blob = await smartFetch(hashToUrl(hash), 'blob');
+      const typed = blob.type && blob.type.startsWith('image/') ? blob : new Blob([blob], { type: 'image/png' });
+      return { hash, blob: typed, url: URL.createObjectURL(typed) };
+    }));
+
+    // Reescribir rutas de textura del .mtl a Blob URLs
+    let mtlText = mtlRaw;
+    textures.forEach(t => { mtlText = mtlText.split(t.hash).join(t.url); });
+
+    // Construir el modelo
+    setStatus('Construyendo escena 3D...', 'busy');
+    const group = await buildModel(objText, mtlText);
+    show({ name, group, objText, mtlRaw, textures });
+    setStatus(`Avatar de ${name} cargado. Arrastra para rotar, rueda para zoom.`, 'ok');
+    $('#who').textContent = `${name} (ID ${userId})`;
+    exportBtns.forEach(b => b.disabled = false);
+  } catch (err) {
+    console.error(err);
+    const msg = err instanceof TypeError ? 'Error de red o CORS. Comprueba tu conexión o desactiva bloqueadores de contenido.' : err.message;
+    setStatus(msg, 'err');
+  } finally {
+    loadBtn.disabled = false;
+  }
+}
+
+async function buildModel(objText, mtlText) {
+  const mtl = new MTLLoader().parse(mtlText, '');
+  mtl.preload();
+  const obj = new OBJLoader().setMaterials(mtl).parse(objText);
+  obj.traverse(o => {
+    if (!o.isMesh) return;
+    o.castShadow = true;
+    (Array.isArray(o.material) ? o.material : [o.material]).forEach(m => {
+      m.side = THREE.DoubleSide;
+      if (m.map) { m.map.colorSpace = THREE.SRGBColorSpace; m.map.anisotropy = 4; m.map.needsUpdate = true; }
+      if (m.map && m.map.image === undefined) m.map.needsUpdate = true;
+      if (m.alphaMap || (m.map && /png/i.test(m.map.name || ''))) m.transparent = true;
+      m.needsUpdate = true;
+    });
+  });
+  // Centrar sobre la plataforma y escalar a ~4 unidades de alto
+  const box = new THREE.Box3().setFromObject(obj);
+  const size = box.getSize(new THREE.Vector3()), center = box.getCenter(new THREE.Vector3());
+  obj.position.sub(new THREE.Vector3(center.x, box.min.y, center.z));
+  const holder = new THREE.Group();
+  holder.add(obj);
+  holder.scale.setScalar(4 / (size.y || 1));
+  return holder;
+}
+
+function show(data) {
+  clearCurrent();
+  current = data;
+  blobUrls = data.textures.map(t => t.url);
+  avatarRoot.add(data.group);
+  applyWireframe($('#wire').checked);
+  controls.target.set(0, 2, 0);
+  camera.position.set(0, 2.6, 8);
+}
+function clearCurrent() {
+  if (!current) return;
+  avatarRoot.remove(current.group);
+  current.group.traverse(o => {
+    if (!o.isMesh) return;
+    o.geometry.dispose();
+    (Array.isArray(o.material) ? o.material : [o.material]).forEach(m => { if (m.map) m.map.dispose(); m.dispose(); });
+  });
+  blobUrls.forEach(u => URL.revokeObjectURL(u));
+  blobUrls = [];
+  current = null;
+}
+
+loadBtn.addEventListener('click', loadAvatar);
+userEl.addEventListener('keydown', e => { if (e.key === 'Enter') loadAvatar(); });
+
+/* ---------- Exportación ---------- */
+function download(data, filename, type) {
+  const blob = data instanceof Blob ? data : new Blob([data], { type });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+const fileBase = () => `${current.name.replace(/[^\w-]/g, '_')}_roblox`;
+
+/* Copia limpia del modelo (sin wireframe) lista para exportar */
+function exportable() {
+  const clone = current.group.clone(true);
+  clone.updateMatrixWorld(true);
+  clone.traverse(o => {
+    if (!o.isMesh) return;
+    const fix = m => { const c = m.clone(); c.wireframe = false; return c; };
+    o.material = Array.isArray(o.material) ? o.material.map(fix) : fix(o.material);
+  });
+  return clone;
+}
+
+const exporters = {
+  async glb() {
+    const result = await new GLTFExporter().parseAsync(exportable(), { binary: true, onlyVisible: true });
+    download(new Blob([result], { type: 'model/gltf-binary' }), `${fileBase()}.glb`);
+  },
+  async zip() {
+    if (typeof JSZip === 'undefined') throw new Error('JSZip no se pudo cargar desde el CDN.');
+    const base = fileBase();
+    const zip = new JSZip();
+    const tex = zip.folder('textures');
+    let mtl = current.mtlRaw, obj = current.objText;
+    for (const t of current.textures) {
+      const ext = /jpe?g/i.test(t.blob.type) ? 'jpg' : 'png';
+      const local = `textures/${t.hash}.${ext}`;
+      tex.file(`${t.hash}.${ext}`, t.blob);
+      mtl = mtl.split(t.hash).join(local);
+    }
+    obj = /^mtllib\s.*$/m.test(obj) ? obj.replace(/^mtllib\s.*$/m, `mtllib ${base}.mtl`) : `mtllib ${base}.mtl\n` + obj;
+    zip.file(`${base}.obj`, obj);
+    zip.file(`${base}.mtl`, mtl);
+    const out = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
+    download(out, `${base}.zip`);
+  },
+  async stl() {
+    const g = exportable();
+    g.updateMatrixWorld(true);
+    const data = new STLExporter().parse(g, { binary: true });
+    download(data, `${fileBase()}.stl`, 'model/stl');
+  },
+  async usdz() {
+    const g = exportable();
+    const tmp = new THREE.Scene();
+    tmp.add(g);
+    const data = await new USDZExporter().parse(tmp);
+    download(new Blob([data], { type: 'model/vnd.usdz+zip' }), `${fileBase()}.usdz`);
+  }
+};
+
+exportBtns.forEach(btn => btn.addEventListener('click', async () => {
+  if (!current) return;
+  const fmt = btn.dataset.fmt, prev = statusEl.textContent, prevCls = statusEl.className;
+  exportBtns.forEach(b => b.disabled = true);
+  setStatus(`Exportando .${fmt}...`, 'busy');
+  try {
+    await exporters[fmt]();
+    setStatus(`Exportado ${fileBase()}.${fmt}`, 'ok');
+  } catch (err) {
+    console.error(err);
+    setStatus(`No se pudo exportar .${fmt}: ${err.message}`, 'err');
+  } finally {
+    exportBtns.forEach(b => b.disabled = false);
+  }
+}));
+</script>
+</body>
+</html>
